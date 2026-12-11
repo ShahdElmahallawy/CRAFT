@@ -125,7 +125,7 @@ refuse to overwrite the published queries unless given `--force`.
 ## Data
 
 `data/` is not in git. Download it and place it at `data/socal/`.
-[Download from here.]([https://arxiv.org/pdf/2611.25128](https://drive.google.com/drive/u/0/folders/1EHU_bB0UN9It6M3T0dTQRi080L15cZiE)) 
+[Download from here.](https://drive.google.com/drive/u/0/folders/1EHU_bB0UN9It6M3T0dTQRi080L15cZiE)
 
 ## Running
 
