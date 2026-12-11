@@ -194,7 +194,20 @@ class LocalLLM:
         parsed = json.loads(raw)
         self.last_usage = parsed.get("usage", {})
         self.last_latency_s = round(time.perf_counter() - t0, 3)
-        text = parsed["choices"][0]["message"]["content"]
+        choice = parsed["choices"][0]
+        text = choice["message"].get("content")
+        if not text:
+            # A reasoning model that spends its whole context thinking returns
+            # an empty content with finish_reason "length". Say so, instead of
+            # letting json.loads(None) raise an opaque TypeError further down.
+            reason = choice.get("finish_reason")
+            usage = parsed.get("usage") or {}
+            raise RuntimeError(
+                f"model returned no content (finish_reason={reason!r}, "
+                f"completion_tokens={usage.get('completion_tokens')}): the model "
+                f"likely used its whole context on reasoning. Retry, raise the "
+                f"served context, or use a model that reasons less."
+            )
         if self.debug:
             print(f"[debug] received response from model={self.model}")
         return _extract_json(text)
@@ -226,7 +239,49 @@ def method_wrapper(name: str, body: str) -> str:
     return "def _tmp(self, a=None, b=None, state=None):\n" + textwrap.indent(body.rstrip() + "\n", "    ")
 
 
+def _body_parses(text: str) -> bool:
+    """Would this body parse once indented into a method?"""
+    try:
+        ast.parse("def _probe(self):\n" + textwrap.indent(text.rstrip() + "\n", "    "))
+        return True
+    except SyntaxError:
+        return False
+
+
+def _repair_ragged_indent(text: str) -> str:
+    """Fix a body whose first line is flush but whose later lines are indented.
+
+    Models sometimes write a body as if continuing the `def` line: line 1 at
+    column 0, every line after it indented one level. textwrap.dedent cannot
+    fix that — it strips the prefix *common to all* lines, and line 1
+    contributes an empty one — so the body fails as "unexpected indent" on line
+    2 even though the code itself is right.
+
+    Applied only as a repair, when the body does not already parse and the
+    dedented version does. That guard matters: a body beginning `for ...:` is
+    also flush-then-indented, but there the indent is real nesting and removing
+    it would destroy a working body.
+    """
+    lines = text.split("\n")
+    if len(lines) < 2 or not lines[0] or lines[0][:1].isspace():
+        return text
+    rest = [l for l in lines[1:] if l.strip()]
+    if not rest:
+        return text
+    prefix = min(len(l) - len(l.lstrip()) for l in rest)
+    if prefix == 0:
+        return text
+    candidate = "\n".join([lines[0]] + [l[prefix:] if l.strip() else l for l in lines[1:]])
+    return candidate if _body_parses(candidate) else text
+
+
 def normalize_body(body: str) -> str:
+    # Some models (e.g. gpt-oss) double-escape newlines in JSON string values,
+    # yielding one long line full of literal "\n". Un-escape ONLY when there is
+    # no real newline but a literal one is present, so a correctly formatted
+    # multi-line body is left alone.
+    if "\n" not in body and "\\n" in body:
+        body = body.replace("\\n", "\n").replace("\\t", "\t")
     text = body.replace("\r\n", "\n").replace("\r", "\n").expandtabs(4).strip()
     if text.startswith("```"):
         lines = text.splitlines()
@@ -235,7 +290,10 @@ def normalize_body(body: str) -> str:
         if lines and lines[-1].strip() == "```":
             lines = lines[:-1]
         text = "\n".join(lines).strip()
-    return textwrap.dedent(text).strip()
+    text = textwrap.dedent(text).strip()
+    # Only attempt the repair on a body that is actually broken, so a
+    # well-formed one can never be altered.
+    return text if _body_parses(text) else _repair_ragged_indent(text)
 
 
 def validate_body(name: str, body: str) -> None:
